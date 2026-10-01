@@ -548,8 +548,11 @@ class variational_posterior:
         score_wrt_log_shape, score_wrt_log_scale = self.gamma_score(S0)
         score_wrt_theta, score_wrt_log_df = self.wishart_score(D)
         return np.concatenate([
-            score_wrt_log_shape, score_wrt_log_scale, score_wrt_theta, score_wrt_log_df]
-        )
+            np.atleast_1d(score_wrt_log_shape),
+            np.atleast_1d(score_wrt_log_scale),
+            np.atleast_1d(score_wrt_theta),
+            np.atleast_1d(score_wrt_log_df),
+        ])
 
     def gamma_score(self, x):
         # Score function for gamma distribution
@@ -558,18 +561,29 @@ class variational_posterior:
         return score_wrt_log_shape, score_wrt_log_scale
 
     def wishart_score(self, D):
-        # Score function for Wishart distribution
-        W = self.df * D
+        # Score function for the Wishart distribution.
         Sigma_inv = np.linalg.inv(self.Sigma)
-        score_wrt_Sigma = 0.5 * Sigma_inv @ (W - self.df * self.Sigma) @ Sigma_inv
-        score_wrt_theta = np.tensordot(
-            score_wrt_Sigma, grad_D_wrt_theta_at_D(self.Sigma), axes=([0,1], [0,1])
+        # Gradient with respect to Sigma:
+        # d/dSigma log q(D)
+        score_wrt_Sigma = 0.5 * Sigma_inv @ (D - self.df * self.Sigma) @ Sigma_inv
+        # Chain rule through Sigma = L L.T and the six
+        # Cholesky parameters.
+        score_wrt_theta = np.tensordot(score_wrt_Sigma,
+            grad_D_wrt_theta_at_D(self.Sigma),axes=([0, 1], [0, 1])
         )
-        p = W.shape[0]
-        _, logdet_W = np.linalg.slogdet(W)
+        p = D.shape[0]
+        _, logdet_D = np.linalg.slogdet(D)
         _, logdet_Sigma = np.linalg.slogdet(self.Sigma)
-        digamma_sum = np.sum([digamma((self.df + 1 - j) / 2.0) for j in range(1, p+1)])
-        score_wrt_log_df = ((self.df - 2) / 2) * (logdet_W - p * np.log(2) - logdet_Sigma - digamma_sum)
+        digamma_sum = np.sum([
+            digamma((self.df + 1 - j) / 2.0)
+            for j in range(1, p + 1)
+        ])
+        # theta_9 = log(df - 2)
+        # Therefore d(df)/d(theta_9) = df - 2.
+        score_wrt_log_df = ((self.df - 2) / 2) * (logdet_D
+            - p * np.log(2) - logdet_Sigma - digamma_sum
+        )
+
         return score_wrt_theta, score_wrt_log_df
 
 
@@ -631,15 +645,175 @@ def importance_sampling(n_samples, gamma_param, nu_param):
 
 
 @disk_memoize()
-def variational_inference(max_iters, K, learning_rate):
-    # Students: implement Variational Inference here.
-    # Before starting, make sure the prior, likelihood and variational_posterior are implemented.
-    # Note: you may change, add, or remove input parameters depending on your design
-    # (e.g. pass initialization values like those prepared in main()).
+def variational_inference(max_iters=2000, K=1024,learning_rate=0.009,):
+    """
+    Variational inference using the REINFORCE leave-one-out estimator.
+    The variational family is: q(z) = q(S0) q(D)
+    where;
+        q(S0) = Gamma(alpha, beta)
+        q(D)  = Wishart(Sigma, df)
+    The optimization parameters are
+        theta = [
+            log(alpha),
+            log(beta),
+            six Cholesky parameters for Sigma,
+            log(df - 2)
+        ]
+    Parameters
+    ----------
+    max_iters : int
+        Number of stochastic gradient iterations.
+    K : int
+        Number of Monte Carlo samples per iteration.
+        Must satisfy K >= 2.
+    learning_rate : float
+        Adam learning rate.
+    Returns
+    -------
+    posterior : variational_posterior
+        Optimized variational posterior.
+    """
+    if K < 2:
+        raise ValueError("K must be at least 2.")
+    
+    # Load data and DTI initialization
+    # ----------------------
+    y, point_estimate, gtab = get_preprocessed_data(force_recompute=False)
+    S0_init, evals_init, evecs_init = point_estimate
+    D_init = compute_D(evals_init,evecs_init).squeeze()
 
-    raise NotImplementedError
+    # Construct prior and likelihood
+    # -------------------------
+    prior = frozen_prior()
+    likelihood = frozen_likelihood(gtab=gtab,sigma=29.0,y=y)
 
-    return variational_posterior(...)
+    # Initialize variational parameters
+    # ----------------------
+    # Gamma: E[S0] = alpha * beta
+    alpha_init = 10.0
+    beta_init = S0_init / alpha_init
+    # Wishart: E[D] = df * Sigma
+    df_init = 10.0
+    Sigma_init = D_init / df_init
+    # theta = [log(alpha), log(beta), theta_Sigma(6), log(df - 2)]
+    theta = np.concatenate([
+        [
+            np.log(alpha_init),
+            np.log(beta_init)
+        ],
+        theta_from_D(Sigma_init),
+        [
+            np.log(df_init - 2.0)
+        ]
+    ])
+
+    # Adam state
+    # ----------------
+    m = np.zeros_like(theta)
+    v = np.zeros_like(theta)
+    beta1 = 0.9
+    beta2 = 0.999
+    eps = 1e-8
+
+    # Store diagnostics for later analysis
+    # ----------------------
+    elbo_history = []
+    gradient_norm_history = []
+    rng = np.random.default_rng(0)
+
+    # Main VI optimization loop
+    # ----------------------
+    for iteration in range(1, max_iters + 1):
+        # Transform theta into distribution parameters
+        shape = np.exp(theta[0])
+        scale = np.exp(theta[1])
+        Sigma = D_from_theta(theta[2:8])
+        df = np.exp(theta[8]) + 2.0
+        # Construct current variational posterior
+        q = variational_posterior(shape=shape,scale=scale,Sigma=Sigma,df=df)
+        # Draw K samples from q
+        # -----------------
+        S0_samples, evals_samples, evecs_samples = q.rvs(size=K,random_state=rng)
+        # Reconstruct D for each sample
+        D_samples = np.array([compute_D(evals_samples[k],evecs_samples[k]).squeeze()
+            for k in range(K)
+        ])
+
+        # Calculate f(z) = log p(y,z) - log q(z)
+        #       = log p(y|z) + log p(z) - log q(z)
+        # ------------------------------
+        f_values = np.zeros(K)
+        for k in range(K):
+            S0_k = S0_samples[k]
+            D_k = D_samples[k]
+            # Convert D back to eigendecomposition
+            evals_k, evecs_k = np.linalg.eigh(D_k)
+            # Sort largest eigenvalue first
+            order = np.argsort(evals_k)[::-1]
+            evals_k = evals_k[order]
+            evecs_k = evecs_k[:, order]
+            # log p(z)
+            log_prior = prior.logpdf(S0_k,evals_k,evecs_k)
+            # log p(y | z)
+            log_likelihood = likelihood.logpdf(S0_k,evecs_k,evals_k)
+            # log q(z)
+            log_q = q.logpdf(S0_k,D_k)
+            f_values[k] = (log_prior + log_likelihood - log_q)
+
+        # REINFORCE leave-one-out estimator
+        # ----------------------
+        # Sum of all f values, used to efficiently calculate
+        # the leave-one-out baseline.
+        f_sum = np.sum(f_values)
+        advantages = np.empty(K)
+        for k in range(K):
+            loo_baseline = (f_sum - f_values[k]) / (K - 1)
+            advantages[k] = (f_values[k] - loo_baseline)
+
+        # Analytical score: score[k] = grad_theta log q_theta(z_k)
+        # ----------------------------------------
+        scores = np.array([
+            q.score(S0_samples[k],D_samples[k])
+            for k in range(K)
+        ])
+        # REINFORCE gradient estimate
+        gradient = np.mean(advantages[:, None] * scores,axis=0)
+
+        # Adam update
+        # ----------
+        m = beta1 * m + (1.0 - beta1) * gradient
+        v = beta2 * v + (1.0 - beta2) * gradient**2
+        m_hat = m / (1.0 - beta1**iteration)
+        v_hat = v / (1.0 - beta2**iteration)
+        theta += learning_rate * (m_hat / (np.sqrt(v_hat) + eps))
+
+        # Diagnostics
+        # ---------
+        elbo_estimate = np.mean(f_values)
+        elbo_history.append(elbo_estimate)
+        gradient_norm_history.append(np.linalg.norm(gradient))
+        # Print progress periodically
+        if (iteration == 1 or iteration % 100 == 0 or iteration == max_iters):
+            print(
+                f"VI iteration {iteration:4d}/{max_iters}: "
+                f"ELBO = {elbo_estimate:.3f}, "
+                f"|grad| = {np.linalg.norm(gradient):.3e}"
+            )
+
+    # Construct final variational posterior
+    # --------------------------
+    shape = np.exp(theta[0])
+    scale = np.exp(theta[1])
+    Sigma = D_from_theta(theta[2:8])
+    df = np.exp(theta[8]) + 2.0
+    posterior = variational_posterior(shape=shape,scale=scale,Sigma=Sigma,df=df)
+    # Attach diagnostics to the posterior object.
+    # This does not change the required interface of rvs/logpdf.
+    posterior.elbo_history = np.asarray(elbo_history)
+    posterior.gradient_norm_history = np.asarray(gradient_norm_history)
+    posterior.optimization_theta = theta.copy()
+
+    return posterior
 
 
 @disk_memoize()
