@@ -621,13 +621,261 @@ Uses memoization to speed up repeated runs.
 """
 
 @disk_memoize()
-def metropolis_hastings(n_samples, gamma_param, nu_param, plot_traces=False):
-    # Students: implement Metropolis-Hastings here.
-    # Before starting, make sure the prior and likelihood are implemented.
-    # Note: you may change, add, or remove input parameters depending on your design
-    # (e.g. pass initialization values like those prepared in main()).
+def metropolis_hastings(n_samples=10000, gamma_param=0.05, nu_param=3, plot_traces=True):
+    """
+    Metropolis-Hastings sampling for Bayesian diffusion tensor imaging.
 
-    raise NotImplementedError
+    Parameters
+    ----------
+    n_samples : int
+        Number of MCMC iterations.
+
+    gamma_param : float
+        Spread parameter for the Gamma proposal of S0.
+
+    nu_param : float
+        Degrees of freedom for the Wishart proposal of D.
+
+    plot_traces : bool
+        Whether to plot trace plots for S0 and tensor eigenvalues.
+
+    Returns
+    -------
+    S0_samples : ndarray, shape (n_samples,)
+    evals_samples : ndarray, shape (n_samples, 3)
+    evecs_samples : ndarray, shape (n_samples, 3, 3)
+    """
+
+    # --------------------------------------------------
+    # 1. Load data and initialize from DIPY
+    # --------------------------------------------------
+
+    y, point_estimate, gtab = get_preprocessed_data()
+    S0_init, evals_init, evecs_init = point_estimate
+    S0_current = float(np.asarray(S0_init).squeeze()) # initial baseline signal
+    evals_current = np.asarray(evals_init).reshape(3) # initial eigenvalues
+    evecs_current = np.asarray(evecs_init).reshape(3, 3) # initial eigenvectors
+
+    # Reconstruct initial diffusion tensor
+    D_current = compute_D(evals_current, evecs_current).squeeze()
+
+    # Validate proposal parameters
+    if gamma_param <= 0:
+        raise ValueError("gamma_param must be positive.")
+    if nu_param <= 2:
+        raise ValueError("nu_param must be greater than 2.")
+
+    # Random number generator
+    rng = np.random.default_rng(0)  # Fixed seed for reproducibility
+
+    # --------------------------------------------------
+    # 2. Initialize prior and likelihood
+    # --------------------------------------------------
+
+    prior = frozen_prior()
+    likelihood = frozen_likelihood(gtab=gtab, sigma=29.0, y=y)
+
+    def log_posterior(S0, evals, evecs):
+        """
+        Log posterior, up to a normalization constant.
+        log p(S0, D | y) = log p(y | S0, D) + log p(S0, D)
+        """
+        log_prior = prior.logpdf(S0, evals, evecs)
+        log_likelihood = likelihood.logpdf(S0, evecs, evals)
+        return float(log_prior + log_likelihood)
+
+    # --------------------------------------------------
+    # 3. Allocate storage
+    # --------------------------------------------------
+
+    S0_samples = np.zeros(n_samples)
+    evals_samples = np.zeros((n_samples, 3))
+    evecs_samples = np.zeros((n_samples, 3, 3))
+    posterior_samples = np.zeros(n_samples)
+    
+    accepted = 0
+    
+    # Log posterior at the initial state
+    log_posterior_current = log_posterior(S0_current, evals_current, evecs_current)
+
+    # --------------------------------------------------
+    # 4. Metropolis-Hastings iterations
+    # --------------------------------------------------
+
+    for t in range(n_samples):
+
+        # ==============================================
+        # A. Propose S0 using Gamma distribution
+        # ==============================================
+
+        # Gamma(γ^(−2), γ^2(S0)), from eq 12 of the project description
+        S0_proposed = rng.gamma(
+            shape=gamma_param ** (-2),
+            scale=gamma_param**2 * S0_current
+        ) 
+
+        # ==============================================
+        # B. Propose D using Wishart distribution
+        # ==============================================
+
+        # W(D, ν), from eq 13 of the project description
+        D_proposed = wishart.rvs(
+            df=nu_param, # Degrees of freedom for the Wishart proposal
+            scale=D_current / nu_param, # Scale matrix for the Wishart proposal
+            random_state=rng
+        ) 
+        D_proposed = np.asarray(D_proposed)
+        D_proposed = 0.5 * (D_proposed + D_proposed.T) # Ensure symmetry
+
+        # ==============================================
+        # C. Decompose proposed tensor
+        # ==============================================
+
+        evals_proposed, evecs_proposed = np.linalg.eigh(D_proposed)
+
+        # Eigenvalues are ascending:
+        # lambda1 <= lambda2 <= lambda3
+        #
+        # This ordering is useful for the existing
+        # plot_results(), which accesses evecs[:, :, 2]
+        # as the principal eigenvector.
+
+        # ==============================================
+        # D. Evaluate proposed posterior 
+        # ==============================================
+        
+        log_posterior_proposed = log_posterior(
+            S0_proposed,
+            evals_proposed,
+            evecs_proposed
+        )
+
+        # ==============================================
+        # E. Calculate forward and reverse proposals
+        # ==============================================
+
+        # Gamma proposal:
+        # q(S0_proposed | S0_current)
+        log_q_S_forward = gamma.logpdf(
+            S0_proposed,
+            a=gamma_param ** (-2),
+            scale=gamma_param**2 * S0_current
+        )
+
+        # q(S0_current | S0_proposed)
+        log_q_S_reverse = gamma.logpdf(
+            S0_current,
+            a=gamma_param ** (-2),
+            scale=gamma_param**2 * S0_proposed
+        )
+
+        # Wishart proposal:
+        # q(D_proposed | D_current)
+        log_q_D_forward = wishart.logpdf(
+            D_proposed,
+            df=nu_param,
+            scale=D_current / nu_param
+        )
+
+        # q(D_current | D_proposed)
+        log_q_D_reverse = wishart.logpdf(
+            D_current,
+            df=nu_param,
+            scale=D_proposed / nu_param
+        )
+
+        # ==============================================
+        # F. Calculate log acceptance ratio
+        # ==============================================
+
+        # The acceptance ratio is given by:
+        # alpha = (p(S0_proposed, D_proposed | y) / p(S0_current, D_current | y)) *
+        #         (q(S0_current | S0_proposed) / q(S0_proposed | S0_current)) *
+        #         (q(D_current | D_proposed) / q(D_proposed | D_current))   
+        log_alpha = (
+            log_posterior_proposed
+            - log_posterior_current
+            + log_q_S_reverse
+            - log_q_S_forward
+            + log_q_D_reverse
+            - log_q_D_forward
+        )
+
+        # ==============================================
+        # G. Accept or reject
+        # ==============================================
+
+        log_u = np.log(rng.random())
+        
+        if t % 1000 == 0:
+            print(f"Iteration {t}: log_alpha = {log_alpha:.4f}, log_u = {log_u:.4f}, rejection = {log_u >= log_alpha}")
+
+        if log_u < min(0.0, log_alpha):
+            S0_current = S0_proposed
+            D_current = D_proposed
+            evals_current = evals_proposed
+            evecs_current = evecs_proposed
+            log_posterior_current = log_posterior_proposed
+            accepted += 1
+
+        # ==============================================
+        # H. Store current state
+        # ==============================================
+
+        S0_samples[t] = S0_current
+        evals_samples[t] = evals_current
+        evecs_samples[t] = evecs_current
+        posterior_samples[t] = log_posterior_current
+    # --------------------------------------------------
+    # 5. Report acceptance rate
+    # --------------------------------------------------
+
+    acceptance_rate = accepted / n_samples
+
+    print("nu_param:", nu_param)
+    print("gamma_param:", gamma_param)
+    print(
+        f"MH acceptance rate: "
+        f"{acceptance_rate:.3f} "
+        f"({acceptance_rate * 100:.1f}%)"
+    )
+
+    # --------------------------------------------------
+    # 6. Optional trace plots
+    # --------------------------------------------------
+
+    if plot_traces:
+        fig, axes = plt.subplots(
+            3, 1,
+            figsize=(12, 12),
+            sharex=True
+        )
+        
+        axes[0].plot(posterior_samples,linewidth=0.5)
+        axes[0].set_ylabel("Log Posterior")
+        axes[0].set_title("Metropolis-Hastings Trace: Log Posterior")
+        axes[0].grid(alpha=0.3)
+
+        axes[1].plot(S0_samples,linewidth=0.5)
+        axes[1].axhline(S0_current,color="red",linestyle="--",alpha=0.5)
+        axes[1].set_ylabel("S0")
+        axes[1].set_title("Metropolis-Hastings Trace: S0")
+        axes[1].grid(alpha=0.3)
+        
+        for i in range(3):
+            axes[2].plot(
+                evals_samples[:, i],
+                linewidth=0.5,
+                label=f"Eigenvalue {i+1}"
+            )
+        axes[2].set_xlabel("Iteration")
+        axes[2].set_ylabel("Diffusion coefficient")
+        axes[2].set_title("Trace: Tensor Eigenvalues")
+        axes[2].legend()
+        axes[2].grid(alpha=0.3)
+
+        plt.tight_layout()
+        plt.savefig("mh_trace_plots.png", dpi=300)
 
     return S0_samples, evals_samples, evecs_samples
 
@@ -851,7 +1099,13 @@ def main():
     n_samples = 10000
 
     # Run Metropolis–Hastings and plot results
-    S0_mh, evals_mh, evecs_mh = metropolis_hastings(force_recompute=False)
+    S0_mh, evals_mh, evecs_mh = metropolis_hastings(
+        n_samples=n_samples, 
+        gamma_param=0.001, 
+        nu_param=2000, 
+        plot_traces=True, 
+        force_recompute=True
+    )
     burn_in = 0
     plot_results(S0_mh[burn_in:], evals_mh[burn_in:], evecs_mh[burn_in:, :, :], evec_principal, method="mh")
 
