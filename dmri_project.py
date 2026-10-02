@@ -538,7 +538,7 @@ class variational_posterior:
             D_samples = D_samples[None, ...]
         # Eigen-decomposition of each symmetric positive-definite D.
         evals_samples, evecs_samples = np.linalg.eigh(D_samples)
-        order = np.argsort(evals_samples, axis=-1)[:, ::-1]
+        order = np.argsort(evals_samples, axis=-1)
         evals_samples = np.take_along_axis(evals_samples,order,axis=-1,)
         evecs_samples = np.take_along_axis(evecs_samples,order[:, None, :],axis=-1,)
         return S0_samples, evals_samples, evecs_samples
@@ -877,18 +877,6 @@ def metropolis_hastings(n_samples=10_000, gamma_param=0.001, nu_param=2000, plot
 
 
 @disk_memoize()
-def importance_sampling(n_samples, gamma_param, nu_param):
-    # Students: implement Importance Sampling here.
-    # Before starting, make sure the prior and likelihood are implemented.
-    # Note: you may change, add, or remove input parameters depending on your design
-    # (e.g. pass initialization values like those prepared in main()).
-
-    raise NotImplementedError
-
-    return importance_weights, S0_samples, evals_samples, evecs_samples
-
-
-@disk_memoize()
 def variational_inference(max_iters=2000, K=1024,learning_rate=0.009,):
     """
     Variational inference using the REINFORCE leave-one-out estimator.
@@ -1218,10 +1206,6 @@ def main():
     S0_mh, evals_mh, evecs_mh = metropolis_hastings(force_recompute=True)
     burn_in = 0
     plot_results(S0_mh[burn_in:], evals_mh[burn_in:], evecs_mh[burn_in:, :, :], evec_principal, method="mh")
-
-    # Run Importance Sampling and plot results
-    w_is, S0_is, evals_is, evecs_is = importance_sampling(force_recompute=False)
-    plot_results(S0_is, evals_is, evecs_is, evec_principal, weights=w_is, method="is")
 
     # Run Variational Inference and plot results
     posterior_vi = variational_inference(force_recompute=False)
