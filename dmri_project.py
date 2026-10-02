@@ -617,7 +617,7 @@ Uses memoization to speed up repeated runs.
 """
 
 @disk_memoize()
-def metropolis_hastings(n_samples=10000, gamma_param=0.05, nu_param=3, plot_traces=True):
+def metropolis_hastings(n_samples=10_000, gamma_param=0.001, nu_param=2000, plot_traces=True):
     """
     Metropolis-Hastings sampling for Bayesian diffusion tensor imaging.
 
@@ -1215,13 +1215,7 @@ def main():
     n_samples = 10000
 
     # Run Metropolis–Hastings and plot results
-    S0_mh, evals_mh, evecs_mh = metropolis_hastings(
-        n_samples=n_samples, 
-        gamma_param=0.001, 
-        nu_param=2000, 
-        plot_traces=True, 
-        force_recompute=True
-    )
+    S0_mh, evals_mh, evecs_mh = metropolis_hastings(force_recompute=True)
     burn_in = 0
     plot_results(S0_mh[burn_in:], evals_mh[burn_in:], evecs_mh[burn_in:, :, :], evec_principal, method="mh")
 
