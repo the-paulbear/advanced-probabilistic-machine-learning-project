@@ -596,21 +596,17 @@ class mvn_reparameterized:
         self.covariance = covariance
 
     def rvs(self, size):
-        theta_samples = np.random.multivariate_normal(self.mean,self.covariance,size=size)
-        S0_samples = np.exp(theta_samples[:, 0])
-        D_samples = np.array([D_from_theta(theta)
-            for theta in theta_samples[:, 1:]
-        ])
-        evals_samples = []
-        evecs_samples = []
-        for D in D_samples:
-            evals, evecs = np.linalg.eigh(D)
-            order = np.argsort(evals)[::-1]
-            evals_samples.append(evals[order])
-            evecs_samples.append(evecs[:, order])
+            theta = multivariate_normal.rvs(mean=self.mean, cov=self.covariance, size=size)      # theta_1 to theta_7
+            S0_samples = np.exp(theta[:, 0])                                                     # log S0 = theta_1
+    
+            D = D_from_theta(theta[:, 1:])
+            evals_samples, evecs_samples = np.linalg.eigh(D)
+    
+            return S0_samples, evals_samples, evecs_samples
 
-        return (S0_samples,np.array(evals_samples),np.array(evecs_samples))
-
+    def logpdf(self, theta):
+            return multivariate_normal.logpdf(theta, mean=self.mean, cov=self.covariance)
+    
 
 """
 =============================================================================
@@ -1066,15 +1062,135 @@ def variational_inference(max_iters=2000, K=1024,learning_rate=0.009,):
 
 @disk_memoize()
 def laplace_approximation():
-    # Students: implement the Laplace Approximation here.
-    # Before starting, make sure the prior, likelihood and mvn_reparameterized are implemented.
-    # Note: you may change, add, or remove input parameters depending on your design
-    # (e.g. pass initialization values like those prepared in main()).
 
-    raise NotImplementedError
+    y, point_estimate, gtab = get_preprocessed_data()
 
-    return mvn_reparameterized(...)
+    # Points for the optimizer from the DTI point estimate
+    S0_init = point_estimate[0]
+    evals_init = point_estimate[1]
+    evecs_init = point_estimate[2]
+    D_init = compute_D(evals_init, evecs_init).squeeze()
 
+    # First point for optimization
+    first_theta = np.concatenate(([np.log(S0_init)], theta_from_D(D_init)))
+
+    def log_posterior(theta, y, gtab):
+
+        S0 = np.exp(theta[0])
+        D = D_from_theta(theta[1:])
+        evals, evecs = np.linalg.eigh(D)
+
+        log_prior = frozen_prior().logpdf(S0, evals, evecs)
+        log_likelihood = frozen_likelihood(gtab).logpdf(S0, evecs, evals, y)
+
+        return log_prior + log_likelihood
+
+
+    def minus_post(theta):
+        return -log_posterior(theta, y, gtab)
+
+    # Find the MAP estimate 
+    map_estimate = minimize(minus_post, first_theta,method="BFGS")
+    theta_hat = map_estimate.x
+
+    # Hessian matrix, step size = 1e-5
+    n = len(theta_hat)
+    Hessian = np.zeros((n, n))
+    h = 1e-5
+
+    for i in range(n):
+        for j in range(n):
+            
+            ei = np.zeros(n); ei[i] = h
+            ej = np.zeros(n); ej[j] = h
+
+            Hessian[i, j] = ( minus_post(theta_hat + ei + ej)
+                              - minus_post(theta_hat + ei - ej)
+                              - minus_post(theta_hat - ei + ej)
+                              + minus_post(theta_hat - ei - ej)
+                            ) / (4 * h**2)
+
+    Hessian = (Hessian + Hessian.T) / 2
+    assert np.all(np.linalg.eigvalsh(Hessian) > 0), "Hessian not positive definite"
+    Cov = np.linalg.inv(Hessian)                #positive definite
+    
+    return mvn_reparameterized(theta_hat, Cov)
+
+# Matrix of posterior summaries for Laplace approximation
+def laplace_summary():
+
+    np.random.seed(0)
+
+    y, point_estimate, gtab = get_preprocessed_data()
+    post = laplace_approximation()
+
+    S0, evals, evecs = post.rvs(size=10000)
+
+    md = dti.mean_diffusivity(evals).squeeze()
+    fa = dti.fractional_anisotropy(evals).squeeze()
+
+    angle = 360/(2*np.pi) * np.arccos(
+        np.abs(np.dot(evecs[:, :, 2], point_estimate[2][:, 0]))
+    )
+
+    results = {
+        "S_0": (S0, point_estimate[0]),
+        "MD": (md, dti.mean_diffusivity(point_estimate[1])),
+        "FA": (fa, dti.fractional_anisotropy(point_estimate[1])),
+        r"$\phi$ ($^\circ$)": (angle, None)
+    }
+
+    for name, (samples, dti_value) in results.items():
+        mean = np.mean(samples)
+        std = np.std(samples)
+        low, upper = np.percentile(samples, [2.5, 97.5])
+
+        print(name, mean, std, low, upper, dti_value)
+
+#Comparison log-posterior vs Gaussian approximations per theta_i
+def plot_laplace_slices():
+
+    y, point_estimate, gtab = get_preprocessed_data()
+    post = laplace_approximation()
+
+    theta_hat = post.mean
+
+    def f(theta):
+        S0 = np.exp(theta[0])
+        D = D_from_theta(theta[1:])
+        evals, evecs = np.linalg.eigh(D)
+
+        lp = frozen_prior().logpdf(S0, evals, evecs)
+        ll = frozen_likelihood(gtab).logpdf(S0, evecs, evals, y)
+
+        return -(lp + ll)
+
+    x = np.linspace(-3, 3, 61)
+    prec = np.linalg.inv(post.covariance)
+
+    fig, axes = plt.subplots(2, 4, figsize=(14, 6))
+    axes = axes.ravel()
+
+    for i in range(7):
+
+        e = np.zeros(7)
+        e[i] = 1.0
+
+        t = x / np.sqrt(prec[i, i])
+
+        true = [f(theta_hat) - f(theta_hat + ti * e) for ti in t]
+        gauss = -0.5 * x**2
+
+        axes[i].plot(x, true, label="log-posterior")
+        axes[i].plot(x, gauss, "--", label="Gaussian")
+        axes[i].set_title(rf"$\theta_{i+1}$")
+
+    axes[0].legend()
+    axes[7].axis("off")
+
+    plt.tight_layout()
+    plt.savefig("laplace_slices.png", dpi=300, bbox_inches="tight")
+    plt.close()
 
 
 """
@@ -1122,7 +1238,8 @@ def main():
     posterior_laplace = laplace_approximation(force_recompute=False)
     S0_laplace, evals_laplace, evecs_laplace = posterior_laplace.rvs(size=n_samples)
     plot_results(S0_laplace, evals_laplace, evecs_laplace, evec_principal, method="laplace")
-
+    laplace_summary()
+    plot_laplace_slices()
     print("Done.")
 
 
