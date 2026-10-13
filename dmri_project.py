@@ -1180,6 +1180,41 @@ def plot_laplace_slices():
     plt.savefig("laplace_slices.png", dpi=300, bbox_inches="tight")
     plt.close()
 
+def posterior_summary(method, S0, evals, evecs, evec_ref):
+    """
+    Calculate posterior means, standard deviations, and 95% credible
+    intervals for S0, mean diffusivity, fractional anisotropy, and angle.
+    """
+    S0 = np.asarray(S0).reshape(-1)
+    evals = np.asarray(evals)
+    evecs = np.asarray(evecs)
+    # Derived diffusion metrics
+    md = np.asarray(dti.mean_diffusivity(evals)).reshape(-1)
+    fa = np.asarray(dti.fractional_anisotropy(evals)).reshape(-1)
+    # Acute angle between sampled and reference principal eigenvectors
+    principal_vectors = evecs[:, :, 2]
+    dot_products = np.sum(principal_vectors * np.asarray(evec_ref)[None, :],axis=1)
+    angle = np.degrees(np.arccos(np.clip(np.abs(dot_products), 0.0, 1.0)))
+    # Calculate posterior summaries
+    quantities = {"S0": S0, "MD": md, "FA": fa, "Angle (degrees)": angle}
+
+    print(f"\n{'=' * 75}")
+    print(f"95% POSTERIOR CREDIBLE INTERVALS: {method}")
+    print(f"{'=' * 75}")
+    print(f"{'Quantity':<20} {'Mean':>14} {'Std':>14} " f"{'Lower 2.5%':>14} {'Upper 97.5%':>14}")
+    print("-" * 75)
+
+    summaries = {}
+
+    for name, samples in quantities.items():
+        mean = np.mean(samples)
+        std = np.std(samples, ddof=1)
+        lower, upper = np.percentile(samples, [2.5, 97.5])
+        summaries[name] = {"mean": mean, "std": std, "lower": lower, "upper": upper}
+        print(f"{name:<20} {mean:>14.6g} {std:>14.6g} " f"{lower:>14.6g} {upper:>14.6g}")
+
+    return summaries
+
 
 """
 =============================================================================
@@ -1206,11 +1241,13 @@ def main():
     S0_mh, evals_mh, evecs_mh = metropolis_hastings(force_recompute=True)
     burn_in = 0
     plot_results(S0_mh[burn_in:], evals_mh[burn_in:], evecs_mh[burn_in:, :, :], evec_principal, method="mh")
+    mh_summary = posterior_summary("Metropolis-Hastings", S0_mh, evals_mh, evecs_mh, evec_principal)
 
     # Run Variational Inference and plot results
     posterior_vi = variational_inference(force_recompute=True)
     S0_vi, evals_vi, evecs_vi = posterior_vi.rvs(size=n_samples)
     plot_results(S0_vi, evals_vi, evecs_vi, evec_principal, method="vi")
+    vi_summary = posterior_summary("Variational Inference",S0_vi, evals_vi, evecs_vi, evec_principal)
 
     # Run Laplace Approximation and plot results
     posterior_laplace = laplace_approximation(force_recompute=True)
@@ -1218,6 +1255,7 @@ def main():
     plot_results(S0_laplace, evals_laplace, evecs_laplace, evec_principal, method="laplace")
     laplace_summary()
     plot_laplace_slices()
+    laplace_summary_results = posterior_summary("Laplace Approximation", S0_laplace, evals_laplace, evecs_laplace, evec_principal)
     print("Done.")
 
 
