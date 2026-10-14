@@ -617,7 +617,7 @@ Uses memoization to speed up repeated runs.
 """
 
 @disk_memoize()
-def metropolis_hastings(n_samples=10_000, gamma_param=0.001, nu_param=2000, plot_traces=True):
+def metropolis_hastings(n_samples=10_000, gamma_param=0.01, nu_param=2500, plot_traces=True):
     """
     Metropolis-Hastings sampling for Bayesian diffusion tensor imaging.
 
@@ -643,11 +643,19 @@ def metropolis_hastings(n_samples=10_000, gamma_param=0.001, nu_param=2000, plot
     """
 
     # --------------------------------------------------
-    # 1. Load data and initialize from DIPY
+    # 1. Load data and initialize from the prior
     # --------------------------------------------------
 
     y, point_estimate, gtab = get_preprocessed_data()
-    S0_init, evals_init, evecs_init = point_estimate
+
+    # Random number generator
+    rng = np.random.default_rng(0)  # Fixed seed for reproducibility
+
+    # Initialize prior before sampling the starting point.
+    prior = frozen_prior()
+    likelihood = frozen_likelihood(gtab=gtab, sigma=29.0, y=y)
+
+    S0_init, evals_init, evecs_init = prior.rvs(random_state=rng)
     S0_current = float(np.asarray(S0_init).squeeze()) # initial baseline signal
     evals_current = np.asarray(evals_init).reshape(3) # initial eigenvalues
     evecs_current = np.asarray(evecs_init).reshape(3, 3) # initial eigenvectors
@@ -661,24 +669,22 @@ def metropolis_hastings(n_samples=10_000, gamma_param=0.001, nu_param=2000, plot
     if nu_param <= 2:
         raise ValueError("nu_param must be greater than 2.")
 
-    # Random number generator
-    rng = np.random.default_rng(0)  # Fixed seed for reproducibility
-
     # --------------------------------------------------
-    # 2. Initialize prior and likelihood
+    # 2. Initialize posterior function
     # --------------------------------------------------
 
-    prior = frozen_prior()
-    likelihood = frozen_likelihood(gtab=gtab, sigma=29.0, y=y)
+    def log_eig_factor(evals):
+        l1, l2, l3 = evals
+        return -np.log(abs(l1 - l2)) - np.log(abs(l1 - l3)) - np.log(abs(l2 - l3))
 
     def log_posterior(S0, evals, evecs):
         """
         Log posterior, up to a normalization constant.
-        log p(S0, D | y) = log p(y | S0, D) + log p(S0, D)
+        log p(S0, D | y) = log p(y | S0, D) + log p(S0, D) - log p(y)
         """
         log_prior = prior.logpdf(S0, evals, evecs)
         log_likelihood = likelihood.logpdf(S0, evecs, evals)
-        return float(log_prior + log_likelihood)
+        return float(log_prior + log_likelihood + log_eig_factor(evals))
 
     # --------------------------------------------------
     # 3. Allocate storage
@@ -1239,9 +1245,9 @@ def main():
 
     # Run Metropolis–Hastings and plot results
     S0_mh, evals_mh, evecs_mh = metropolis_hastings(force_recompute=True)
-    burn_in = 0
+    burn_in = 500
     plot_results(S0_mh[burn_in:], evals_mh[burn_in:], evecs_mh[burn_in:, :, :], evec_principal, method="mh")
-    mh_summary = posterior_summary("Metropolis-Hastings", S0_mh, evals_mh, evecs_mh, evec_principal)
+    mh_summary = posterior_summary("Metropolis-Hastings", S0_mh[burn_in:], evals_mh[burn_in:], evecs_mh[burn_in:, :, :], evec_principal)
 
     # Run Variational Inference and plot results
     posterior_vi = variational_inference(force_recompute=True)
