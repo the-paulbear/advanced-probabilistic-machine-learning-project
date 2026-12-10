@@ -26,8 +26,11 @@ The project uses the [Stanford HARDI dataset](https://purl.stanford.edu/ng782rw8
 
 ## Repository Contents
 
-- `dmri_project.py` – Main implementation, including data preprocessing, Bayesian model components, inference methods, and visualization.
-- `report.pdf` – Complete project report presenting the methodology, experiments, results, and discussion.
+- `dmri_project.py` – Main Python implementation, including data preprocessing, Bayesian model components (priors and likelihood), inference algorithms, and visualization utilities.
+- `tests.ipynb` – Jupyter notebook containing tests and verification of the prior and likelihood implementations.
+- `APML_Project.pdf` – Final project report presenting the theoretical background, methodology, implementation details, experimental results, comparison of inference methods, and discussion.
+- `results/` – Directory containing figures and visualizations generated during the analysis, including posterior distributions, trace plots, and comparisons between inference methods.
+- `README.md` – Project overview, course information, repository structure, dependencies, and instructions for running the code.
 
 ## Requirements
 
@@ -45,8 +48,7 @@ python dmri_project.py
 The script preprocesses the dataset, runs the inference methods, and generates posterior visualizations and summary statistics.
 
 ## Report
-See the [report](APML_Project.pdf) for the complete project report.
-
+See [APML_Project.pdf](APML_Project.pdf) for the complete project report.
 
 ## Repository Structure
 
