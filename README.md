@@ -2,7 +2,7 @@
 
 This repository contains the implementation of a course project for [Advanced Probabilistic Machine Learning (1RT705)](https://www.uu.se/en/study/course?query=1RT705) at **Uppsala University**.
 
-The project explores Bayesian inference methods for Diffusion Tensor Imaging (DTI), focusing on estimating local tissue properties from diffusion MRI measurements. Three inference approaches are implemented and compared: **Metropolis–Hastings**, **Variational Inference**, and the **Laplace Approximation**.
+The project explores Bayesian inference methods for Diffusion Tensor Imaging (DTI), focusing on estimating local tissue properties from diffusion MRI measurements. Three inference approaches are implemented and compared: **Metropolis–Hastings**, **Variational Inference**, and the **Laplace Approximation**. See [APML_Project.pdf](APML_Project.pdf) for the complete project report. 
 
 The course is led by [Jens Sjölund](https://jsjol.github.io/) at the Department of Information Technology, Uppsala University.
 
@@ -46,9 +46,6 @@ pip install numpy matplotlib scipy dipy
 python dmri_project.py
 ```
 The script preprocesses the dataset, runs the inference methods, and generates posterior visualizations and summary statistics.
-
-## Report
-See [APML_Project.pdf](APML_Project.pdf) for the complete project report.
 
 ## Repository Structure
 
